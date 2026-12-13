@@ -4,10 +4,13 @@ import time
 import sqlite3
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
 from groq import Groq
 
-load_dotenv()
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 st.set_page_config(
     page_title="NL2SQL Chat Assistant",
