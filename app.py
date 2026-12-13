@@ -13,7 +13,7 @@ except ImportError:
 
 st.set_page_config(
     page_title="NL2SQL Chat Assistant",
-    page_icon="🗄️",
+    page_icon="🤖",
     layout="wide"
 )
 
@@ -104,9 +104,10 @@ def generate_sql_and_summary(question, schema_text, api_key):
     sql_prompt = (
         "Convert the user's plain English question into a single read-only SQLite SELECT query.\n"
         f"Schema:\n{schema_text}\n"
-        "Return ONLY the raw SQL query with no markdown or explanations. "
-        "Join students.department = departments.dept_name if HOD or department details are requested. "
-        "If unsafe or unrelated to the schema, return INVALID_QUERY."
+        "Rules:\n"
+        "1. Return ONLY the raw SQL query with no markdown fences, backticks, or explanations.\n"
+        "2. Join students.department = departments.dept_name if HOD or department details are requested.\n"
+        "3. If the question asks to modify data or is unrelated to the schema, return exactly: INVALID_QUERY"
     )
     sql_res = client.chat.completions.create(
         model=MODEL_NAME,
@@ -120,15 +121,13 @@ def generate_sql_and_summary(question, schema_text, api_key):
     sql_query = re.sub(r"^```sql\s*|\s*```$", "", sql_query, flags=re.IGNORECASE).strip()
 
     if sql_query == "INVALID_QUERY" or not is_safe_select(sql_query):
-        return sql_query, ""
+        return sql_query, "", pd.DataFrame()
 
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query(sql_query, conn)
     conn.close()
 
-    sum_prompt = (
-        "Write a concise, clear one-sentence plain-English summary of the query result for the user's question."
-    )
+    sum_prompt = "Write a concise, natural one-sentence plain-English summary of the SQL query result answering the user's question."
     sum_res = client.chat.completions.create(
         model=MODEL_NAME,
         messages=[
@@ -138,38 +137,74 @@ def generate_sql_and_summary(question, schema_text, api_key):
         temperature=0.2
     )
     summary = sum_res.choices[0].message.content.strip()
-    return sql_query, summary
+    return sql_query, summary, df
 
 init_db()
 
-st.markdown("### 🗄️ NL2SQL Chat Assistant")
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+st.title("🤖 NL2SQL Chat Assistant")
 
 api_key = get_api_key()
 if not api_key:
     api_key = st.text_input("Groq API Key", type="password", placeholder="gsk_...")
 
-question = st.text_input("Ask a question about the database", placeholder="e.g., show detail of those students whose age is greater or equal to 20 with hod name")
+with st.expander("📊 View Database Dataset (`students` & `departments`)", expanded=True):
+    col1, col2 = st.columns(2)
+    conn = sqlite3.connect(DB_PATH)
+    with col1:
+        st.caption("students table")
+        st.dataframe(pd.read_sql_query("SELECT * FROM students;", conn), use_container_width=True, hide_index=True)
+    with col2:
+        st.caption("departments table")
+        st.dataframe(pd.read_sql_query("SELECT * FROM departments;", conn), use_container_width=True, hide_index=True)
+    conn.close()
 
-if question and api_key:
-    schema_text = get_schema_text()
-    try:
-        sql_query, summary = generate_sql_and_summary(question, schema_text, api_key)
-        if sql_query == "INVALID_QUERY" or not is_safe_select(sql_query):
-            st.error("Only read-only SELECT queries matching the database schema are allowed.")
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        if msg["role"] == "user":
+            st.markdown(msg["content"])
         else:
             st.markdown("**📝 Summary**")
-            st.success(summary)
-
+            st.success(msg["summary"])
             st.markdown("**💻 Generated SQL**")
-            st.code(sql_query, language="sql")
-
-            conn = sqlite3.connect(DB_PATH)
-            result_df = pd.read_sql_query(sql_query, conn)
-            conn.close()
-
+            st.code(msg["sql"], language="sql")
             st.markdown("**📊 Result Table**")
-            st.dataframe(result_df, use_container_width=True, hide_index=True)
-    except Exception as exc:
-        st.error(f"Error: {exc}")
-elif question and not api_key:
-    st.warning("Please provide GROQ_API_KEY in Streamlit Secrets or enter it above.")
+            st.dataframe(msg["df"], use_container_width=True, hide_index=True)
+
+prompt = st.chat_input("Ask a question about the database...")
+
+if prompt:
+    if not api_key:
+        st.warning("Please configure GROQ_API_KEY in Streamlit Secrets or enter it above.")
+    else:
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Generating SQL and analyzing results..."):
+                try:
+                    schema_text = get_schema_text()
+                    sql_query, summary, result_df = generate_sql_and_summary(prompt, schema_text, api_key)
+                    if sql_query == "INVALID_QUERY" or not is_safe_select(sql_query):
+                        st.error("Blocked or unsupported query. Only read-only SELECT statements matching the schema are allowed.")
+                    else:
+                        st.markdown("**📝 Summary**")
+                        st.success(summary)
+
+                        st.markdown("**💻 Generated SQL**")
+                        st.code(sql_query, language="sql")
+
+                        st.markdown("**📊 Result Table**")
+                        st.dataframe(result_df, use_container_width=True, hide_index=True)
+
+                        st.session_state.messages.append({
+                            "role": "assistant",
+                            "summary": summary,
+                            "sql": sql_query,
+                            "df": result_df
+                        })
+                except Exception as exc:
+                    st.error(f"Error: {exc}")
